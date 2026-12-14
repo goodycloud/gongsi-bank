@@ -32,6 +32,7 @@ let SYNC = store.get('sync', { code: '', cursor: 0, outbox: [], at: 0 });
 let MEMO = store.get('memo', {});      // 개념 카드 메모 {cardId: {v, t}} — 기기 간에 마지막에 고친 쪽이 이긴다
 let VOCK = store.get('vock', {});      // 영단어 마지막 결과 {wordId: {ok, t}} — 마지막에 본 쪽이 이긴다
 let VUSER = store.get('vuser', {});    // 내가 추가한 단어·고친 뜻 {id: {en, ko, memo, del, t}}
+let PAPERS = store.get('papers', {});  // 시험지 PDF {id: {s, kind, title, ids, t(만든 때), m(마지막 변경), done?, at?, ans?, min?, del?}} — paper.js
 { let fix = false; for (const h of HIST) if (!h.u) { h.u = uid(); fix = true; } if (fix) store.set('hist', HIST); }
 const HSEEN = new Set(HIST.map(h => h.u));
 const DATA = {}, OX = {}, CON = {};
@@ -219,10 +220,11 @@ function applyRemote(items) {
     else if (e.k === 'm') { const cur = MEMO[e.d.id]; if (!cur || e.t > cur.t) MEMO[e.d.id] = { v: String(e.d.v || ''), t: e.t }; }
     else if (e.k === 'vk') { const cur = VOCK[e.d.id]; if (!cur || e.t > cur.t) { VOCK[e.d.id] = { ok: !!e.d.ok, t: e.t }; n++; } }
     else if (e.k === 'vw') { const cur = VUSER[e.d.id]; if (!cur || e.t > cur.t) { VUSER[e.d.id] = vwOf(e.d, e.t); n++; } }
+    else if (e.k === 'pp' && e.d && e.d.id) { const cur = PAPERS[e.d.id]; if (!cur || e.t > (cur.m || 0)) { PAPERS[e.d.id] = { ...e.d, m: e.t }; n++; } }
   }
   if (n) HIST.sort((a, b) => a.t - b.t);
   store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('daily', DAILY); store.set('memo', MEMO);
-  store.set('vock', VOCK); store.set('vuser', VUSER);
+  store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS);
   return n;
 }
 function syncNow(manual) {
@@ -270,6 +272,7 @@ function enableSync(code) {
   for (const [id, v] of Object.entries(MEMO)) SYNC.outbox.push({ u: uid(), k: 'm', d: { id, v: v.v }, t: v.t });
   for (const [id, v] of Object.entries(VOCK)) SYNC.outbox.push({ u: uid(), k: 'vk', d: { id, ok: v.ok }, t: v.t });
   for (const [id, v] of Object.entries(VUSER)) SYNC.outbox.push({ u: uid(), k: 'vw', d: { id, en: v.en, ko: v.ko, memo: v.memo, del: v.del }, t: v.t });
+  for (const v of Object.values(PAPERS)) SYNC.outbox.push({ u: uid(), k: 'pp', d: v, t: v.m || v.t });
   store.set('sync', SYNC);
   return syncNow(true);
 }
@@ -323,9 +326,10 @@ async function showHome() {
     const recent = hs.slice(-100), acc = recent.length ? recent.filter(h => h.ok).length / recent.length : null;
     const ds = dailyState(s.key, 'q');
     const dTxt = ds ? (ds.done.size >= ds.ids.length ? '오늘의 10 완료' : `오늘의 10 · ${ds.done.size}/${ds.ids.length}`) : '오늘의 10 시작 전';
+    const np = Object.values(PAPERS).filter(p => p.s === s.key && !p.done && !p.del).length;
     return `<button class="subj" data-k="${s.key}" type="button">
       <span class="nm">${s.name}</span>
-      <span class="ln ${ds && ds.done.size >= ds.ids.length ? 'done' : ''}">${dTxt}</span>
+      <span class="ln ${ds && ds.done.size >= ds.ids.length ? 'done' : ''}">${dTxt}${np ? ` · 시험지 답 입력 ${np}` : ''}</span>
       <span class="acc">오늘 ${today.length}문제 · 최근 정답률 <b>${pct(acc)}</b></span>
       <span class="meter" aria-hidden="true"><i style="width:${(last.size / d.items.length * 100).toFixed(1)}%"></i></span>
       <span class="ln">${last.size.toLocaleString()} / ${d.items.length.toLocaleString()}문항 풀어봄</span>
@@ -365,6 +369,7 @@ async function showSubject(key) {
   $app.innerHTML = bar(back(), s.name, `${d.items.length.toLocaleString()}문항`) + `
     <div class="modes">
       <button class="mode primary" data-m="daily" type="button"><span class="mt">오늘의 10문제</span><span class="ms">${dSub}</span></button>
+      <button class="mode" data-m="paper" type="button"><span class="mt">시험지 PDF</span><span class="ms">${(() => { const np = Object.values(PAPERS).filter(p => p.s === key && !p.done && !p.del).length; return np ? `답 입력 기다리는 시험지 ${np}개` : '굿노트로 풀고 답만 입력 · 오늘의 10문제 또는 영역·단원 골라서'; })()}</span></button>
       ${cu ? `<button class="mode" data-m="concept" type="button"><span class="mt">개념 카드</span><span class="ms">책 읽은 뒤 카드로 확인 → 그 단원 기출 · ${cu}단원</span></button>` : ''}
       ${oxRow}
       <button class="mode" data-m="wrong" type="button" ${wn ? '' : 'disabled'}><span class="mt">오답 10문제</span><span class="ms">${wn ? (wn > SET_N ? `틀린 문제 ${wn}개 중 ${SET_N}개` : `틀린 문제 ${wn}개 모두`) : '아직 틀린 문제가 없어요'}</span></button>
@@ -382,6 +387,7 @@ async function showSubject(key) {
     else if (m === 'star') startSet(key, 'star', starIds(key));
     else if (m === 'units') showUnits(key);
     else if (m === 'concept') showConceptList(key);
+    else if (m === 'paper') showPapers(key);
     else startStream(key, 'mix');
   });
   window.scrollTo(0, 0);
@@ -423,7 +429,7 @@ function showUnits(key) {
 
 /* ── 풀기: 세트(정해진 목록)와 스트림(끝없이) ───────────────── */
 let S = null;   // {key, mode, ox, list?, idx, res:Map(id→h), code?, seen:Set, cur, picked, t0, n, ok}
-const MODE_NAME = { daily: '오늘의 10문제', ox: '오늘의 OX 20', oxwrong: 'OX 오답 20', wrong: '오답 10문제', unit: '단원 10문제', star: '저장한 문제', mix: '계속 풀기', focus: '단원 집중', cunit: '단원 기출', cq: '개념 기출', cox: '개념 OX' };
+const MODE_NAME = { daily: '오늘의 10문제', ox: '오늘의 OX 20', oxwrong: 'OX 오답 20', wrong: '오답 10문제', unit: '단원 10문제', star: '저장한 문제', mix: '계속 풀기', focus: '단원 집중', cunit: '단원 기출', cq: '개념 기출', cox: '개념 OX', paper: '시험지' };
 const OX_MODES = new Set(['ox', 'oxwrong', 'cox']);
 
 function startSet(key, mode, ids, code, ret) {
@@ -645,8 +651,9 @@ function showResults() {
   }).join('');
   const ok = [...S.res.values()].filter(h => h.ok).length;
   const ret = S.ret || (() => showSubject(key));
-  setDock(`<button class="btn" id="again" type="button">${S.ret ? '개념 카드로' : SUBJ[key].name + '으로'}</button>`);
-  $app.innerHTML = `<div class="bar">${back(S.ret ? '← 개념' : '← ' + SUBJ[key].name)}<h1 class="sm">${MODE_NAME[S.mode]}</h1><span class="sub">${ok} / ${S.list.length} 맞음</span></div>
+  const rl = S.retLabel || (S.ret ? '개념' : SUBJ[key].name);
+  setDock(`<button class="btn" id="again" type="button">${S.retLabel ? rl + ' 목록으로' : S.ret ? '개념 카드로' : SUBJ[key].name + '으로'}</button>`);
+  $app.innerHTML = `<div class="bar">${back('← ' + rl)}<h1 class="sm">${esc(S.title || MODE_NAME[S.mode])}</h1><span class="sub">${ok} / ${S.list.length} 맞음</span></div>
     <div class="card"><h2>${ok} / ${S.list.length}</h2><p class="note">문항을 누르면 다시 볼 수 있어요.</p></div>
     <ol class="results">${rows}</ol>`;
   on('[data-back]', ret);
@@ -1145,7 +1152,7 @@ async function showStats() {
 }
 
 function exportBackup() {
-  const data = JSON.stringify({ v: 2, at: new Date().toISOString(), hist: HIST, stars: STARS, flags: FLAGS, daily: DAILY, memo: MEMO, vock: VOCK, vuser: VUSER });
+  const data = JSON.stringify({ v: 2, at: new Date().toISOString(), hist: HIST, stars: STARS, flags: FLAGS, daily: DAILY, memo: MEMO, vock: VOCK, vuser: VUSER, papers: PAPERS });
   const name = '9급문제은행_백업_' + dateKey() + '.json';
   const blob = new Blob([data], { type: 'application/json' });
   const file = new File([blob], name, { type: 'application/json' });
@@ -1169,7 +1176,8 @@ async function importBackup(f) {
     for (const [id, m] of Object.entries(d.memo || {})) if (!MEMO[id] || m.t > MEMO[id].t) MEMO[id] = m;
     for (const [id, m] of Object.entries(d.vock || {})) if (!VOCK[id] || m.t > VOCK[id].t) { VOCK[id] = m; emit({ k: 'vk', d: { id, ok: m.ok }, t: m.t }); }
     for (const [id, m] of Object.entries(d.vuser || {})) if (!VUSER[id] || m.t > VUSER[id].t) { VUSER[id] = m; emit({ k: 'vw', d: { id, ...m }, t: m.t }); }
-    store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('memo', MEMO); store.set('vock', VOCK); store.set('vuser', VUSER);
+    for (const [id, m] of Object.entries(d.papers || {})) if (!PAPERS[id] || (m.m || 0) > (PAPERS[id].m || 0)) { PAPERS[id] = m; emit({ k: 'pp', d: m, t: m.m || m.t }); }
+    store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('memo', MEMO); store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS);
     toast(`기록 ${add}건을 합쳤어요`);
     showStats();
   } catch (e) { toast('백업 파일을 읽지 못했어요'); }
