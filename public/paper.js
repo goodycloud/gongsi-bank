@@ -288,6 +288,39 @@ function qHtml(key, q, no) {
   return parts;
 }
 
+// 지문 상자(그림 없는 것)를 높이 avail 안에 들어가는 줄까지와 나머지로 가른다. 글자 단위로 줄 시작을 찾는다.
+const canSplit = el => el.classList.contains('pq-box') && !el.querySelector('img');
+function splitBox(box, avail) {
+  const cs = getComputedStyle(box);
+  const limit = box.getBoundingClientRect().top + avail - parseFloat(cs.paddingBottom) - parseFloat(cs.borderBottomWidth) - 3;
+  const pos = [], w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n; n = w.nextNode()) for (let i = 0; i < n.data.length; i++) if (!/\s/.test(n.data[i])) pos.push([n, i]);
+  if (pos.length < 2) return null;
+  const r = document.createRange();
+  const bottom = j => { const [n, i] = pos[j]; r.setStart(n, i); r.setEnd(n, i + 1); const rc = r.getClientRects(); return (rc.length ? rc[rc.length - 1] : r.getBoundingClientRect()).bottom; };
+  // 읽는 순서대로 아래로만 내려가므로 이분 탐색: limit를 넘는 첫 글자 = 넘치는 줄의 첫 글자
+  let lo = 0, hi = pos.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (bottom(m) > limit) hi = m; else lo = m + 1; }
+  if (lo <= 0 || lo >= pos.length) return null;
+  const [cn, ci] = pos[lo];
+  const head = document.createRange(); head.setStart(box, 0); head.setEnd(cn, ci);
+  const tail = document.createRange(); tail.setStart(cn, ci); tail.setEnd(box, box.childNodes.length);
+  const a = box.cloneNode(false), b = box.cloneNode(false);
+  a.appendChild(head.cloneContents()); b.appendChild(tail.cloneContents());
+  trimEdge(a, true); trimEdge(b, false);
+  if (!a.textContent.trim() || !b.textContent.trim()) return null;
+  a.classList.add('cut-b'); b.classList.add('cut-t');
+  return [a, b];
+}
+function trimEdge(el, end) {
+  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), ns = [];
+  for (let n = w.nextNode(); n; n = w.nextNode()) ns.push(n);
+  if (end) ns.reverse();
+  for (const n of ns) { n.data = end ? n.data.replace(/\s+$/, '') : n.data.replace(/^\s+/, ''); if (n.data) break; }
+  // 잘리면서 비어 버린 문단(div)은 지운다
+  el.querySelectorAll('div').forEach(d => { if (!d.textContent.trim() && !d.querySelector('img')) d.remove(); });
+}
+
 async function layoutPaper(stage, p) {
   const key = p.s, d = DATA[key], name = SUBJ[key].name, N = p.ids.length;
   const mkPage = first => {
@@ -305,7 +338,8 @@ async function layoutPaper(stage, p) {
   pages.push(pg);
   let col = pg.querySelectorAll('.pcol')[0];
   const nextCol = () => { ci++; if (ci > 1) { pg = mkPage(false); pages.push(pg); ci = 0; } col = pg.querySelectorAll('.pcol')[ci]; };
-  const fits = () => col.scrollHeight <= col.clientHeight + 1;
+  // 마지막 요소의 아래 끝으로 잰다(scrollHeight는 끝 요소의 아래 여백까지 넣어서 실제보다 일찍 '넘침'이 된다)
+  const fits = () => { const l = col.lastElementChild; return !l || l.getBoundingClientRect().bottom <= col.getBoundingClientRect().top + col.clientHeight + 0.5; };
   const put = el => {
     col.appendChild(el);
     if (fits()) return true;
@@ -334,17 +368,47 @@ async function layoutPaper(stage, p) {
     await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 4000))]);
   }
   probe.remove();
-  for (const el of els) {
-    if (put(el)) continue;
-    // 한 단보다 긴 문항: 머리(출처·발문)는 다음 조각과 붙이고, 나머지는 조각마다 단을 넘긴다
-    col.removeChild(el);
+  const colBottom = () => col.getBoundingClientRect().top + col.clientHeight;
+  const mkCont = () => { const x = document.createElement('div'); x.className = 'pq cont'; return x; };
+  // 한 단보다 긴 문항은 지문 상자를 줄 단위로 잘라 다음 단으로 이어 간다(실제 시험지처럼).
+  // 발문(출처·문제)만 단 끝에 혼자 남기지 않고, 그림·표·선지처럼 못 자르는 것은 통째로 다음 단으로.
+  const flow = el => {
     const kids = [...el.children];
-    const pieces = [];
-    let first = document.createElement('div'); first.className = 'pq';
-    first.append(kids[0], kids[1]); if (kids[2]) first.append(kids[2]);
-    pieces.push(first);
-    for (const k of kids.slice(3)) { const w = document.createElement('div'); w.className = 'pq cont'; w.append(k); pieces.push(w); }
-    for (const pc of pieces) if (!put(pc)) { /* 조각 하나가 한 단보다 길면 그대로 둔다(잘림 방지로 글자를 줄임) */ pc.classList.add('tight'); }
+    let box = document.createElement('div'); box.className = 'pq';
+    col.appendChild(box);
+    let fresh = col.firstElementChild === box;
+    const newCol = () => { nextCol(); box = mkCont(); col.appendChild(box); fresh = true; };
+    let guard = 0;
+    while (kids.length && guard++ < 400) {
+      const k = kids.shift();
+      box.appendChild(k);
+      if (fits()) continue;
+      if (canSplit(k)) {
+        const avail = colBottom() - k.getBoundingClientRect().top;
+        const parts = avail > 64 ? splitBox(k, avail) : null;
+        if (parts) {
+          box.replaceChild(parts[0], k);
+          if (fits()) { kids.unshift(parts[1]); newCol(); continue; }
+          box.replaceChild(k, parts[0]);
+        }
+      }
+      box.removeChild(k);
+      const headOnly = box.children.length > 0 && [...box.children].every(c => c.matches('.pq-tag,.pq-stem'));
+      if (!box.children.length && fresh) { box.appendChild(k); k.classList.add('tight'); continue; }   // 빈 단에도 안 들어가는 그림 등
+      if (headOnly && fresh) { box.appendChild(k); k.classList.add('tight'); continue; }
+      if (headOnly) { box.remove(); nextCol(); col.appendChild(box); fresh = true; kids.unshift(k); continue; }
+      newCol(); kids.unshift(k);
+    }
+    if (!box.children.length) box.remove();
+  };
+  for (const el of els) {
+    col.appendChild(el);
+    if (fits()) continue;
+    const h = el.offsetHeight, full = col.clientHeight, room = colBottom() - el.getBoundingClientRect().top;
+    col.removeChild(el);
+    if (h <= full) { nextCol(); col.appendChild(el); if (fits()) continue; col.removeChild(el); }
+    else if (room < full * 0.25 && col.children.length) nextCol();   // 남은 자리가 적으면 새 단에서 시작
+    flow(el);
   }
   // 마지막에 답안 칸
   const ak = document.createElement('div');
