@@ -33,6 +33,7 @@ let MEMO = store.get('memo', {});      // 개념 카드 메모 {cardId: {v, t}} 
 let VOCK = store.get('vock', {});      // 영단어 마지막 결과 {wordId: {ok, t}} — 마지막에 본 쪽이 이긴다
 let VUSER = store.get('vuser', {});    // 내가 추가한 단어·고친 뜻 {id: {en, ko, memo, del, t}}
 let PAPERS = store.get('papers', {});  // 시험지 PDF {id: {s, kind, title, ids, t(만든 때), m(마지막 변경), done?, at?, ans?, min?, del?}} — paper.js
+let PLAN = store.get('plan', { done: {}, hrs: {} });   // 오늘 할 일 {done: {id: {on, t}}, hrs: {날짜: {h, t}}} — plan.js
 { let fix = false; for (const h of HIST) if (!h.u) { h.u = uid(); fix = true; } if (fix) store.set('hist', HIST); }
 const HSEEN = new Set(HIST.map(h => h.u));
 const DATA = {}, OX = {}, CON = {};
@@ -221,10 +222,12 @@ function applyRemote(items) {
     else if (e.k === 'vk') { const cur = VOCK[e.d.id]; if (!cur || e.t > cur.t) { VOCK[e.d.id] = { ok: !!e.d.ok, t: e.t }; n++; } }
     else if (e.k === 'vw') { const cur = VUSER[e.d.id]; if (!cur || e.t > cur.t) { VUSER[e.d.id] = vwOf(e.d, e.t); n++; } }
     else if (e.k === 'pp' && e.d && e.d.id) { const cur = PAPERS[e.d.id]; if (!cur || e.t > (cur.m || 0)) { PAPERS[e.d.id] = { ...e.d, m: e.t }; n++; } }
+    else if (e.k === 'pd' && e.d && e.d.id) { const cur = PLAN.done[e.d.id]; if (!cur || e.t > cur.t) { PLAN.done[e.d.id] = { on: !!e.d.on, t: e.t }; n++; } }
+    else if (e.k === 'ph' && e.d && e.d.dk) { const cur = PLAN.hrs[e.d.dk]; if (!cur || e.t > cur.t) { PLAN.hrs[e.d.dk] = { h: e.d.h == null ? null : +e.d.h, t: e.t }; n++; } }
   }
   if (n) HIST.sort((a, b) => a.t - b.t);
   store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('daily', DAILY); store.set('memo', MEMO);
-  store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS);
+  store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS); store.set('plan', PLAN);
   return n;
 }
 function syncNow(manual) {
@@ -273,6 +276,8 @@ function enableSync(code) {
   for (const [id, v] of Object.entries(VOCK)) SYNC.outbox.push({ u: uid(), k: 'vk', d: { id, ok: v.ok }, t: v.t });
   for (const [id, v] of Object.entries(VUSER)) SYNC.outbox.push({ u: uid(), k: 'vw', d: { id, en: v.en, ko: v.ko, memo: v.memo, del: v.del }, t: v.t });
   for (const v of Object.values(PAPERS)) SYNC.outbox.push({ u: uid(), k: 'pp', d: v, t: v.m || v.t });
+  for (const [id, v] of Object.entries(PLAN.done)) SYNC.outbox.push({ u: uid(), k: 'pd', d: { id, on: v.on }, t: v.t });
+  for (const [dk, v] of Object.entries(PLAN.hrs)) SYNC.outbox.push({ u: uid(), k: 'ph', d: { dk, h: v.h }, t: v.t });
   store.set('sync', SYNC);
   return syncNow(true);
 }
@@ -335,14 +340,15 @@ async function showHome() {
       <span class="ln">${last.size.toLocaleString()} / ${d.items.length.toLocaleString()}문항 풀어봄</span>
     </button>`;
   }).join('');
-  let vtile = '';
+  let vtile = '', ptile = '';
   for (const k of Object.keys(DECKS)) { try { await loadDeck(k); vtile += vocTile(k); } catch (e) { } }
+  try { await loadPlan(); ptile = planTile(); } catch (e) { }
   $app.innerHTML = `<div class="bar"><h1>9급 문제은행</h1>
       <span class="sub"><button class="icon-btn" id="sync-badge" type="button">${syncLabel()}</button></span>
       <button class="icon-btn" id="go-stats" type="button">통계</button></div>
-    <div class="subjects">${cards}${vtile}</div>
+    <div class="subjects">${ptile}${cards}${vtile}</div>
     <p class="note">${dk} · 과목을 눌러 오늘의 10문제, OX, 오답, 단원별로 풀 수 있어요.</p>`;
-  on('.subj', b => b.dataset.k[0] === 'v' ? showVoc(b.dataset.k[1]) : showSubject(b.dataset.k));
+  on('.subj', b => b.dataset.plan ? showPlan() : b.dataset.k[0] === 'v' ? showVoc(b.dataset.k[1]) : showSubject(b.dataset.k));
   document.getElementById('go-stats').onclick = showStats;
   document.getElementById('sync-badge').onclick = showSync;
   window.scrollTo(0, 0);
@@ -429,7 +435,7 @@ function showUnits(key) {
 
 /* ── 풀기: 세트(정해진 목록)와 스트림(끝없이) ───────────────── */
 let S = null;   // {key, mode, ox, list?, idx, res:Map(id→h), code?, seen:Set, cur, picked, t0, n, ok}
-const MODE_NAME = { daily: '오늘의 10문제', ox: '오늘의 OX 20', oxwrong: 'OX 오답 20', wrong: '오답 10문제', unit: '단원 10문제', star: '저장한 문제', mix: '계속 풀기', focus: '단원 집중', cunit: '단원 기출', cq: '개념 기출', cox: '개념 OX', paper: '시험지' };
+const MODE_NAME = { daily: '오늘의 10문제', ox: '오늘의 OX 20', oxwrong: 'OX 오답 20', wrong: '오답 10문제', unit: '단원 10문제', star: '저장한 문제', mix: '계속 풀기', focus: '단원 집중', cunit: '단원 기출', cq: '개념 기출', cox: '개념 OX', paper: '시험지', plan: '계획 기출' };
 const OX_MODES = new Set(['ox', 'oxwrong', 'cox']);
 
 function startSet(key, mode, ids, code, ret) {
@@ -592,8 +598,8 @@ function renderItem() {
   const { key } = S;
   const it = itemOf(S.cur);
   const prog = S.list ? `${Math.min(S.res.size + (S.picked ? 0 : 1), S.list.length)} / ${S.list.length}` : `이번 ${S.n}문제${S.n ? ` · ${S.ok}개 맞음` : ''}`;
-  const title = S.mode === 'unit' || S.mode === 'focus' || S.mode === 'cunit' ? (DATA[key].conf.units[S.code] || S.code) : MODE_NAME[S.mode];
-  $app.innerHTML = `<div class="bar">${back(S.ret ? '← 개념' : '← ' + SUBJ[key].name)}<h1 class="sm">${esc(title)}</h1><span class="sub">${prog}</span></div>`
+  const title = S.title || (S.mode === 'unit' || S.mode === 'focus' || S.mode === 'cunit' ? (DATA[key].conf.units[S.code] || S.code) : MODE_NAME[S.mode]);
+  $app.innerHTML = `<div class="bar">${back(S.retLabel ? '← ' + S.retLabel : S.ret ? '← 개념' : '← ' + SUBJ[key].name)}<h1 class="sm">${esc(title)}</h1><span class="sub">${prog}</span></div>`
     + (S.list ? `<div class="pdots" aria-hidden="true">${S.list.map((id, j) => { const h = S.res.get(id); return `<i class="${h ? (h.ok ? 'ok' : 'no') : ''}${j === S.idx ? ' cur' : ''}"></i>`; }).join('')}</div>` : '')
     + (S.ox ? oxHtml(key, it, S.picked) : questionHtml(key, it, S.picked));
   on('[data-back]', () => S.ret ? S.ret() : showSubject(key));
@@ -652,7 +658,7 @@ function showResults() {
   const ok = [...S.res.values()].filter(h => h.ok).length;
   const ret = S.ret || (() => showSubject(key));
   const rl = S.retLabel || (S.ret ? '개념' : SUBJ[key].name);
-  setDock(`<button class="btn" id="again" type="button">${S.retLabel ? rl + ' 목록으로' : S.ret ? '개념 카드로' : SUBJ[key].name + '으로'}</button>`);
+  setDock(`<button class="btn" id="again" type="button">${S.retLabel ? (S.retBtn || rl + ' 목록으로') : S.ret ? '개념 카드로' : SUBJ[key].name + '으로'}</button>`);
   $app.innerHTML = `<div class="bar">${back('← ' + rl)}<h1 class="sm">${esc(S.title || MODE_NAME[S.mode])}</h1><span class="sub">${ok} / ${S.list.length} 맞음</span></div>
     <div class="card"><h2>${ok} / ${S.list.length}</h2><p class="note">문항을 누르면 다시 볼 수 있어요.</p></div>
     <ol class="results">${rows}</ol>`;
@@ -1152,7 +1158,7 @@ async function showStats() {
 }
 
 function exportBackup() {
-  const data = JSON.stringify({ v: 2, at: new Date().toISOString(), hist: HIST, stars: STARS, flags: FLAGS, daily: DAILY, memo: MEMO, vock: VOCK, vuser: VUSER, papers: PAPERS });
+  const data = JSON.stringify({ v: 2, at: new Date().toISOString(), hist: HIST, stars: STARS, flags: FLAGS, daily: DAILY, memo: MEMO, vock: VOCK, vuser: VUSER, papers: PAPERS, plan: PLAN });
   const name = '9급문제은행_백업_' + dateKey() + '.json';
   const blob = new Blob([data], { type: 'application/json' });
   const file = new File([blob], name, { type: 'application/json' });
@@ -1177,7 +1183,10 @@ async function importBackup(f) {
     for (const [id, m] of Object.entries(d.vock || {})) if (!VOCK[id] || m.t > VOCK[id].t) { VOCK[id] = m; emit({ k: 'vk', d: { id, ok: m.ok }, t: m.t }); }
     for (const [id, m] of Object.entries(d.vuser || {})) if (!VUSER[id] || m.t > VUSER[id].t) { VUSER[id] = m; emit({ k: 'vw', d: { id, ...m }, t: m.t }); }
     for (const [id, m] of Object.entries(d.papers || {})) if (!PAPERS[id] || (m.m || 0) > (PAPERS[id].m || 0)) { PAPERS[id] = m; emit({ k: 'pp', d: m, t: m.m || m.t }); }
-    store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('memo', MEMO); store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS);
+    const pl = d.plan || {};
+    for (const [id, m] of Object.entries(pl.done || {})) if (!PLAN.done[id] || m.t > PLAN.done[id].t) { PLAN.done[id] = m; emit({ k: 'pd', d: { id, on: m.on }, t: m.t }); }
+    for (const [dk, m] of Object.entries(pl.hrs || {})) if (!PLAN.hrs[dk] || m.t > PLAN.hrs[dk].t) { PLAN.hrs[dk] = m; emit({ k: 'ph', d: { dk, h: m.h }, t: m.t }); }
+    store.set('hist', HIST); store.set('stars', STARS); store.set('flags', FLAGS); store.set('memo', MEMO); store.set('vock', VOCK); store.set('vuser', VUSER); store.set('papers', PAPERS); store.set('plan', PLAN);
     toast(`기록 ${add}건을 합쳤어요`);
     showStats();
   } catch (e) { toast('백업 파일을 읽지 못했어요'); }
