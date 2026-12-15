@@ -142,7 +142,8 @@ const FIX = [['kor', '국어 하프'], ['eng', '영어 하프'], ['voc', '영단
 function vocLabel(dk) {
   if (typeof VD === 'undefined' || !VD.w) return '영단어 + 숙어';
   const n = Math.floor((pdate(dk).getTime() - VOC_START) / DAY) + 1, N = VD.w.nDays;
-  return n >= 1 ? `영단어 DAY ${(n - 1) % N + 1} + 숙어` : '영단어 + 숙어';
+  const r = Math.floor((n - 1) / N) + 1;
+  return n >= 1 ? `영단어 DAY ${(n - 1) % N + 1}${r > 1 ? ` (${r}회독)` : ''} + 숙어` : '영단어 + 숙어';
 }
 function nine(key, codes) {                 // 그 단원들의 9급 기출과 푼 수
   const d = DATA[key]; if (!d) return { ids: [], n: 0 };
